@@ -1,0 +1,67 @@
+# Local loop only: source-coverage builds and local assertion output.
+x-node-cov: &node-cov
+  image: dqlite-node:coverage
+services:
+  node1:
+    <<: *node-cov
+    build:
+      context: ..
+      dockerfile: node/Dockerfile
+      args:
+        COVERAGE: llvm
+    entrypoint: ["sh", "-c", "mkdir -p /coverage/node1 && exec forward-logs dqnode"]
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/node1/sdk.jsonl
+      GOCOVERDIR: /coverage/node1
+      LLVM_PROFILE_FILE: /coverage/node1/%c%m.profraw
+    volumes:
+      - coverage:/coverage
+  node2:
+    <<: *node-cov
+    entrypoint: ["sh", "-c", "mkdir -p /coverage/node2 && exec forward-logs dqnode"]
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/node2/sdk.jsonl
+      GOCOVERDIR: /coverage/node2
+      LLVM_PROFILE_FILE: /coverage/node2/%c%m.profraw
+    volumes:
+      - coverage:/coverage
+  node3:
+    <<: *node-cov
+    entrypoint: ["sh", "-c", "mkdir -p /coverage/node3 && exec forward-logs dqnode"]
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/node3/sdk.jsonl
+      GOCOVERDIR: /coverage/node3
+      LLVM_PROFILE_FILE: /coverage/node3/%c%m.profraw
+    volumes:
+      - coverage:/coverage
+  node4:
+    <<: *node-cov
+    entrypoint: ["sh", "-c", "mkdir -p /coverage/node4 && exec forward-logs dqnode"]
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/node4/sdk.jsonl
+      GOCOVERDIR: /coverage/node4
+      LLVM_PROFILE_FILE: /coverage/node4/%c%m.profraw
+    volumes:
+      - coverage:/coverage
+  node5:
+    <<: *node-cov
+    entrypoint: ["sh", "-c", "mkdir -p /coverage/node5 && exec forward-logs dqnode"]
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/node5/sdk.jsonl
+      GOCOVERDIR: /coverage/node5
+      LLVM_PROFILE_FILE: /coverage/node5/%c%m.profraw
+    volumes:
+      - coverage:/coverage
+  driver:
+    build:
+      context: ..
+      dockerfile: driver/Dockerfile
+      args:
+        COVERAGE: llvm
+    image: dqlite-driver:coverage
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /tmp/sdk.jsonl
+      EVENTUALLY_DISABLE: "${EVENTUALLY_DISABLE:-1}"
+      EVENTUALLY_AFTER: "${EVENTUALLY_AFTER:-}"
+volumes:
+  coverage:

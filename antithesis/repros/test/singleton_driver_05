@@ -1,0 +1,3 @@
+#!/bin/sh
+# Repro 05 (findings/05-*): runs once in this timeline.
+exec dqrepro run 05

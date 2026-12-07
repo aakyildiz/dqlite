@@ -1,0 +1,105 @@
+services:
+  node1:
+    container_name: node1
+    hostname: node1
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: node/Dockerfile
+    image: dqlite-node:latest
+    environment:
+      NODE_NAME: node1
+      NODE_ADDR: node1:9001
+      NODE_JOIN: ""
+      LOG_FORWARD_SOCKET: /logs/driver.sock
+      LOG_FORWARD_MATCH: "dqlite-at "
+      LOG_FORWARD_QUIET: "dqlite-at applied "
+      # Avoid the client bugs in findings/01 and 03 (see node/main.go); "0" exposes them.
+      WORKAROUND_KNOWN_BUGS: "1"
+    volumes:
+      - clients:/clients
+      - logs:/logs
+  node2:
+    container_name: node2
+    hostname: node2
+    platform: linux/amd64
+    image: dqlite-node:latest
+    environment:
+      NODE_NAME: node2
+      NODE_ADDR: node2:9001
+      NODE_JOIN: "node1:9001,node3:9001,node4:9001,node5:9001"
+      LOG_FORWARD_SOCKET: /logs/driver.sock
+      LOG_FORWARD_MATCH: "dqlite-at "
+      LOG_FORWARD_QUIET: "dqlite-at applied "
+      # Avoid the client bugs in findings/01 and 03 (see node/main.go); "0" exposes them.
+      WORKAROUND_KNOWN_BUGS: "1"
+    volumes:
+      - clients:/clients
+      - logs:/logs
+  node3:
+    container_name: node3
+    hostname: node3
+    platform: linux/amd64
+    image: dqlite-node:latest
+    environment:
+      NODE_NAME: node3
+      NODE_ADDR: node3:9001
+      NODE_JOIN: "node1:9001,node2:9001,node4:9001,node5:9001"
+      LOG_FORWARD_SOCKET: /logs/driver.sock
+      LOG_FORWARD_MATCH: "dqlite-at "
+      LOG_FORWARD_QUIET: "dqlite-at applied "
+      # Avoid the client bugs in findings/01 and 03 (see node/main.go); "0" exposes them.
+      WORKAROUND_KNOWN_BUGS: "1"
+    volumes:
+      - clients:/clients
+      - logs:/logs
+  node4:
+    container_name: node4
+    hostname: node4
+    platform: linux/amd64
+    image: dqlite-node:latest
+    environment:
+      NODE_NAME: node4
+      NODE_ADDR: node4:9001
+      NODE_JOIN: "node1:9001,node2:9001,node3:9001,node5:9001"
+      LOG_FORWARD_SOCKET: /logs/driver.sock
+      LOG_FORWARD_MATCH: "dqlite-at "
+      LOG_FORWARD_QUIET: "dqlite-at applied "
+      # Avoid the client bugs in findings/01 and 03 (see node/main.go); "0" exposes them.
+      WORKAROUND_KNOWN_BUGS: "1"
+    volumes:
+      - clients:/clients
+      - logs:/logs
+  node5:
+    container_name: node5
+    hostname: node5
+    platform: linux/amd64
+    image: dqlite-node:latest
+    environment:
+      NODE_NAME: node5
+      NODE_ADDR: node5:9001
+      NODE_JOIN: "node1:9001,node2:9001,node3:9001,node4:9001"
+      LOG_FORWARD_SOCKET: /logs/driver.sock
+      LOG_FORWARD_MATCH: "dqlite-at "
+      LOG_FORWARD_QUIET: "dqlite-at applied "
+      # Avoid the client bugs in findings/01 and 03 (see node/main.go); "0" exposes them.
+      WORKAROUND_KNOWN_BUGS: "1"
+    volumes:
+      - clients:/clients
+      - logs:/logs
+  driver:
+    container_name: driver
+    hostname: driver
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: driver/Dockerfile
+    image: dqlite-driver:latest
+    environment:
+      NODES: node1,node2,node3,node4,node5
+    volumes:
+      - clients:/clients
+      - logs:/logs
+volumes:
+  clients:
+  logs:

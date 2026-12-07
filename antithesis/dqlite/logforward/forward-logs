@@ -1,0 +1,33 @@
+#!/bin/bash
+# Run a command with its stderr piped through log-forward, passing signals on,
+# and exit with the command's status. Lets the forwarder drain for up to 5 s.
+set -m
+fifo=$(mktemp -u /tmp/forward-logs.XXXXXX)
+mkfifo "$fifo"
+# Open both ends here before unlinking the FIFO, so neither child opens it by
+# path (that raced the rm and could hang the command forever). Opening O_RDWR
+# first never blocks; then the read-only and write-only opens don't either.
+exec 3<>"$fifo" 4<"$fifo" 5>"$fifo" 3>&-
+rm -f "$fifo"
+log-forward <&4 4<&- 5>&- >&2 &
+fwd=$!
+"$@" 2>&5 4<&- 5>&- &
+child=$!
+exec 4<&- 5>&-
+for sig in TERM INT QUIT HUP USR1 USR2; do
+  trap "kill -$sig $child 2>/dev/null" "$sig"
+done
+while true; do
+  wait "$child"
+  status=$?
+  # wait returns early when a trapped signal arrives; keep waiting while the
+  # child is alive.
+  if kill -0 "$child" 2>/dev/null; then continue; fi
+  break
+done
+for _ in $(seq 50); do
+  kill -0 "$fwd" 2>/dev/null || break
+  sleep 0.1
+done
+kill "$fwd" 2>/dev/null
+exit "$status"

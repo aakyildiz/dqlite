@@ -1,0 +1,3 @@
+#!/bin/sh
+# Repro 04 (findings/04-*): runs once in this timeline.
+exec dqrepro run 04

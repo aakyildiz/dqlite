@@ -1,0 +1,12 @@
+# Minimal reproductions of findings/01..05. One container: dqrepro starts its
+# own dqlite nodes as child processes and drives each scenario itself. The
+# test template has one singleton driver per repro, so each timeline runs one.
+services:
+  driver:
+    container_name: driver
+    hostname: driver
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: dqlite-repro:latest

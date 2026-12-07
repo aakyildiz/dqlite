@@ -1,0 +1,671 @@
+diff --git a/Makefile.am b/Makefile.am
+index a22f509..781abfb 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -43,6 +43,7 @@ basic_dqlite_sources = \
+   src/fsm.c \
+   src/gateway.c \
+   src/leader.c \
++  src/antithesis.c \
+   src/lib/assert.c \
+   src/lib/addr.c \
+   src/lib/buffer.c \
+diff --git a/src/antithesis.c b/src/antithesis.c
+new file mode 100644
+index 0000000..1de3e0f
+--- /dev/null
++++ b/src/antithesis.c
+@@ -0,0 +1,221 @@
++#include "antithesis.h"
++
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++/* Coverage instrumentation shim: must be in exactly one translation unit of
++ * the shared library. */
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wstrict-prototypes"
++#pragma GCC diagnostic ignored "-Wmissing-prototypes"
++#pragma GCC diagnostic ignored "-Wcast-qual"
++#pragma GCC diagnostic ignored "-Wconversion"
++#pragma GCC diagnostic ignored "-Wsign-conversion"
++#pragma GCC diagnostic ignored "-Wpedantic"
++#pragma GCC diagnostic ignored "-Wunused-parameter"
++#pragma GCC diagnostic ignored "-Wmissing-variable-declarations"
++#include "antithesis_instrumentation.h"
++#pragma GCC diagnostic pop
++
++struct at_spec {
++	const char *message;
++	const char *assert_type;  /* always | sometimes | reachability */
++	const char *display_type; /* Always | Sometimes | Reachable | Unreachable */
++	bool must_hit;
++	const char *file;
++	const char *function;
++	int line;
++};
++
++#define ALWAYS(msg, f, fn) {msg, "always", "Always", true, f, fn, 0}
++#define UNREACHABLE(msg, f, fn) {msg, "reachability", "Unreachable", false, f, fn, 0}
++#define REACHABLE(msg, f, fn) {msg, "reachability", "Reachable", true, f, fn, 0}
++
++static const struct at_spec specs[AT__COUNT] = {
++    [AT_INTERNAL_ASSERT_FAILS] = UNREACHABLE(
++	"dqlite: an internal assertion fails", "src/lib/assert.c", "dqlite_fail"),
++    [AT_COMMITTED_CONFLICT] = UNREACHABLE(
++	"raft: a follower receives an entry that conflicts with its committed log",
++	"src/raft/replication.c", "deleteConflictingEntries"),
++    [AT_TWO_LEADERS_SAME_TERM] = UNREACHABLE(
++	"raft: a leader receives AppendEntries from another leader of its term",
++	"src/raft/recv_append_entries.c", "recvAppendEntries"),
++    [AT_COMMIT_INDEX_MONOTONIC] = ALWAYS(
++	"raft: a node's commit index never decreases", "src/raft/replication.c",
++	"replicationApply"),
++    [AT_APPLIED_INDEX_MONOTONIC] = ALWAYS(
++	"raft: a node's applied index never decreases and never passes its commit index",
++	"src/raft/replication.c", "replicationApply"),
++    [AT_TERM_MONOTONIC] = ALWAYS(
++	"raft: a node's term only increases", "src/raft/recv.c",
++	"recvBumpCurrentTerm"),
++    [AT_LEADER_TERM_GE_LAST_LOG_TERM] = ALWAYS(
++	"raft: a new leader's last log term is at most its current term",
++	"src/raft/convert.c", "convertToLeader"),
++    [AT_FOLLOWER_TRUNCATES_UNCOMMITTED] = REACHABLE(
++	"raft: a follower truncates uncommitted entries that conflict with the leader's",
++	"src/raft/replication.c", "deleteConflictingEntries"),
++    [AT_INSTALL_SNAPSHOT] = REACHABLE(
++	"raft: a follower installs a snapshot sent by the leader",
++	"src/raft/replication.c", "installSnapshotCb"),
++    [AT_TAKE_SNAPSHOT] = REACHABLE(
++	"raft: a node takes a snapshot", "src/raft/replication.c",
++	"takeSnapshot"),
++    [AT_LEADER_STEPS_DOWN_HIGHER_TERM] = REACHABLE(
++	"raft: a leader steps down after seeing a higher term",
++	"src/raft/recv.c", "recvBumpCurrentTerm"),
++    [AT_TIMEOUT_NOW_ELECTION] = REACHABLE(
++	"raft: a follower starts an election on TimeoutNow (leadership transfer)",
++	"src/raft/recv_timeout_now.c", "recvTimeoutNow"),
++    [AT_RESTART_WITH_LOG] = REACHABLE(
++	"raft: a node restarts with entries in its log", "src/raft/start.c",
++	"raft_start"),
++    [AT_LEADER_NOOP_BARRIER_FAILS] = REACHABLE(
++	"raft: a leader loses leadership with requests still pending",
++	"src/raft/convert.c", "convertClear"),
++    [AT_GATEWAY_LEADERSHIP_LOST] = REACHABLE(
++	"dqlite: a write fails with leadership lost", "src/gateway.c",
++	"failure"),
++    [AT_GATEWAY_NOT_LEADER] = REACHABLE(
++	"dqlite: a request fails because the node is not the leader",
++	"src/gateway.c", "failure"),
++};
++
++static int out_fd = -1;
++static atomic_bool seen_true[AT__COUNT];
++static atomic_bool seen_false[AT__COUNT];
++
++static void write_all(int fd, const char *buf, size_t len)
++{
++	while (len > 0) {
++		ssize_t n = write(fd, buf, len);
++		if (n <= 0) {
++			return;
++		}
++		buf += n;
++		len -= (size_t)n;
++	}
++}
++
++/* Escape a C string for JSON into @out (bounded). */
++static void json_str(char *out, size_t cap, const char *s)
++{
++	size_t j = 0;
++	for (; *s && j + 7 < cap; s++) {
++		unsigned char c = (unsigned char)*s;
++		if (c == '"' || c == '\\') {
++			out[j++] = '\\';
++			out[j++] = (char)c;
++		} else if (c < 0x20) {
++			j += (size_t)snprintf(out + j, cap - j, "\\u%04x", c);
++		} else {
++			out[j++] = (char)c;
++		}
++	}
++	out[j] = '\0';
++}
++
++static void emit(enum at_id id, bool hit, bool cond, const char *details)
++{
++	const struct at_spec *s = &specs[id];
++	char msg[512];
++	char line[4096];
++	int n;
++	if (out_fd < 0) {
++		return;
++	}
++	json_str(msg, sizeof msg, s->message);
++	n = snprintf(line, sizeof line,
++		     "{\"antithesis_assert\":{\"hit\":%s,\"must_hit\":%s,"
++		     "\"assert_type\":\"%s\",\"display_type\":\"%s\","
++		     "\"message\":\"%s\",\"condition\":%s,\"id\":\"%s\","
++		     "\"location\":{\"class\":\"\",\"function\":\"%s\","
++		     "\"file\":\"%s\",\"begin_line\":%d,\"begin_column\":0}"
++		     "%s%s}}\n",
++		     hit ? "true" : "false", s->must_hit ? "true" : "false",
++		     s->assert_type, s->display_type, msg,
++		     cond ? "true" : "false", msg, s->function, s->file,
++		     s->line, details ? ",\"details\":" : "",
++		     details ? details : "");
++	if (n <= 0) {
++		return;
++	}
++	if ((size_t)n >= sizeof line) {
++		/* Details too long: drop them rather than emit broken JSON. */
++		emit(id, hit, cond, NULL);
++		return;
++	}
++	write_all(out_fd, line, (size_t)n);
++}
++
++__attribute__((constructor)) static void at_init(void)
++{
++	const char *path = getenv("ANTITHESIS_SDK_LOCAL_OUTPUT");
++	char buf[1024];
++	if (path == NULL || *path == '\0') {
++		const char *dir = getenv("ANTITHESIS_OUTPUT_DIR");
++		if (dir == NULL || *dir == '\0') {
++			return;
++		}
++		snprintf(buf, sizeof buf, "%s/sdk.jsonl", dir);
++		path = buf;
++	}
++	out_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++	if (out_fd < 0) {
++		return;
++	}
++	for (int i = 0; i < AT__COUNT; i++) {
++		emit((enum at_id)i, false, false, NULL);
++	}
++}
++
++void at_assert(enum at_id id, bool cond, const char *details_fmt, ...)
++{
++	char details[2048];
++	atomic_bool *seen = cond ? &seen_true[id] : &seen_false[id];
++	if (atomic_exchange(seen, true)) {
++		return;
++	}
++	/* Reachability: Reachable evaluates true, Unreachable false. */
++	if (strcmp(specs[id].assert_type, "reachability") == 0) {
++		cond = specs[id].must_hit;
++	}
++	if (details_fmt != NULL) {
++		va_list ap;
++		va_start(ap, details_fmt);
++		vsnprintf(details, sizeof details, details_fmt, ap);
++		va_end(ap);
++	}
++	emit(id, true, cond, details_fmt != NULL ? details : NULL);
++}
++
++void at_log(const char *fmt, ...)
++{
++	char line[1024];
++	int n = snprintf(line, sizeof line, "dqlite-at ");
++	va_list ap;
++	va_start(ap, fmt);
++	n += vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
++	va_end(ap);
++	if (n > (int)sizeof line - 2) {
++		n = (int)sizeof line - 2;
++	}
++	line[n++] = '\n';
++	write_all(STDERR_FILENO, line, (size_t)n);
++}
++
++uint64_t at_hash(const void *data, size_t len)
++{
++	const unsigned char *p = data;
++	uint64_t h = 1469598103934665603ULL;
++	for (size_t i = 0; i < len; i++) {
++		h ^= p[i];
++		h *= 1099511628211ULL;
++	}
++	return h;
++}
+diff --git a/src/antithesis.h b/src/antithesis.h
+new file mode 100644
+index 0000000..82bbf45
+--- /dev/null
++++ b/src/antithesis.h
+@@ -0,0 +1,44 @@
++/* Antithesis assertions and Raft-state log lines for dqlite.
++ *
++ * C has no Antithesis SDK, so this module writes assertions in the fallback
++ * JSONL format (catalog at load time, one evaluation per distinct outcome),
++ * and prints "dqlite-at ..." log lines on stderr for the workload's log
++ * forwarder. Applied only in the Antithesis build. */
++#ifndef DQLITE_ANTITHESIS_H_
++#define DQLITE_ANTITHESIS_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum at_id {
++	AT_INTERNAL_ASSERT_FAILS = 0,
++	AT_COMMITTED_CONFLICT,
++	AT_TWO_LEADERS_SAME_TERM,
++	AT_COMMIT_INDEX_MONOTONIC,
++	AT_APPLIED_INDEX_MONOTONIC,
++	AT_TERM_MONOTONIC,
++	AT_LEADER_TERM_GE_LAST_LOG_TERM,
++	AT_FOLLOWER_TRUNCATES_UNCOMMITTED,
++	AT_INSTALL_SNAPSHOT,
++	AT_TAKE_SNAPSHOT,
++	AT_LEADER_STEPS_DOWN_HIGHER_TERM,
++	AT_TIMEOUT_NOW_ELECTION,
++	AT_RESTART_WITH_LOG,
++	AT_LEADER_NOOP_BARRIER_FAILS,
++	AT_GATEWAY_LEADERSHIP_LOST,
++	AT_GATEWAY_NOT_LEADER,
++	AT__COUNT
++};
++
++/* Evaluate assertion @id with @cond. @details is a JSON object or NULL. */
++void at_assert(enum at_id id, bool cond, const char *details_fmt, ...)
++    __attribute__((format(printf, 3, 4)));
++
++/* Print a "dqlite-at <fmt>" line on stderr, in one write. */
++void at_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++
++/* FNV-1a 64 of a buffer. */
++uint64_t at_hash(const void *data, size_t len);
++
++#endif /* DQLITE_ANTITHESIS_H_ */
+diff --git a/src/gateway.c b/src/gateway.c
+index 74a2403..cbab46f 100644
+--- a/src/gateway.c
++++ b/src/gateway.c
+@@ -3,6 +3,7 @@
+ #include "bind.h"
+ #include "db.h"
+ #include "gateway.h"
++#include "antithesis.h"
+ #include "leader.h"
+ #include "lib/assert.h"
+ #include "lib/registry.h"
+@@ -223,10 +224,12 @@ static void exec_failure(struct gateway *g, struct handle *req, int raft_rc)
+ 	}
+ 	
+ 	if (raft_rc == RAFT_NOTLEADER) {
++		at_assert(AT_GATEWAY_NOT_LEADER, true, NULL);
+ 		return failure(req, SQLITE_IOERR_NOT_LEADER, "not leader");
+ 	}
+ 	
+ 	if (raft_rc == RAFT_LEADERSHIPLOST) {
++		at_assert(AT_GATEWAY_LEADERSHIP_LOST, true, NULL);
+ 		return failure(req, SQLITE_IOERR_LEADERSHIP_LOST,
+ 			       "leadership lost");
+ 	}
+diff --git a/src/lib/assert.c b/src/lib/assert.c
+index 6b708a1..344df46 100644
+--- a/src/lib/assert.c
++++ b/src/lib/assert.c
+@@ -2,6 +2,7 @@
+ 
+ #include "assert.h"
+ #include "../tracing.h"
++#include "../antithesis.h"
+ #include <unistd.h>
+ 
+ /* This is necessary as dqlite is using -Werror, but glibc defines __assert_fail
+@@ -16,6 +17,9 @@ void dqlite_fail(const char *__assertion,
+ 		 unsigned int __line,
+ 		 const char *__function)
+ {
++	at_assert(AT_INTERNAL_ASSERT_FAILS, false,
++		  "{\"assertion\":\"%s\",\"file\":\"%s\",\"line\":%u,\"function\":\"%s\"}",
++		  __assertion, __file, __line, __function);
+ 	dqlite_print_trace(1);
+ 	__assert_fail(__assertion, __file, __line, __function);
+ }
+diff --git a/src/raft/convert.c b/src/raft/convert.c
+index 883b35c..3ac7b79 100644
+--- a/src/raft/convert.c
++++ b/src/raft/convert.c
+@@ -1,4 +1,5 @@
+ #include "convert.h"
++#include "../antithesis.h"
+ #include "../lib/assert.h"
+ #include "../lib/queue.h"
+ #include "../raft.h"
+@@ -73,6 +74,12 @@ static void freeRaftState(const struct raft *r)
+ 			raft_free(r->leader_state.progress);
+ 
+ 			/* Fail all outstanding requests */
++			if (!queue_empty(&r->leader_state.requests)) {
++				at_assert(AT_LEADER_NOOP_BARRIER_FAILS, true,
++					  "{\"id\":%llu,\"term\":%llu}",
++					  (unsigned long long)r->id,
++					  (unsigned long long)r->current_term);
++			}
+ 			while (!queue_empty(&r->leader_state.requests)) {
+ 				struct request *req;
+ 				queue *head;
+@@ -196,12 +203,17 @@ int convertToCandidate(struct raft *r, bool disrupt_leader)
+ 			convertSetState(r, RAFT_FOLLOWER);
+ 			return rv;
+ 		}
++		at_log("term id=%llu term=%llu", (unsigned long long)r->id,
++		       (unsigned long long)term);
+ 		rv = r->io->set_vote(r->io, r->id);
+ 		if (rv != 0) {
+ 			tracef("set_vote self failed %d", rv);
+ 			convertSetState(r, RAFT_FOLLOWER);
+ 			return rv;
+ 		}
++		at_log("vote id=%llu term=%llu for=%llu",
++		       (unsigned long long)r->id, (unsigned long long)term,
++		       (unsigned long long)r->id);
+ 		r->current_term = term;
+ 		r->voted_for = r->id;
+ 		tracef("self elect and convert to leader");
+@@ -227,6 +239,16 @@ void convertInitialBarrierCb(struct raft_barrier *req, int status)
+ int convertToLeader(struct raft *r)
+ {
+ 	tracef("become leader for term %" PRIu64, r->current_term);
++	at_assert(AT_LEADER_TERM_GE_LAST_LOG_TERM,
++		  logLastTerm(r->log) <= r->current_term,
++		  "{\"id\":%llu,\"term\":%llu,\"last_log_term\":%llu}",
++		  (unsigned long long)r->id,
++		  (unsigned long long)r->current_term,
++		  (unsigned long long)logLastTerm(r->log));
++	at_log("leader id=%llu term=%llu last_index=%llu commit=%llu",
++	       (unsigned long long)r->id, (unsigned long long)r->current_term,
++	       (unsigned long long)logLastIndex(r->log),
++	       (unsigned long long)r->commit_index);
+ 
+ 	convertSetState(r, RAFT_LEADER);
+ 
+diff --git a/src/raft/election.c b/src/raft/election.c
+index 6453a3a..480a970 100644
+--- a/src/raft/election.c
++++ b/src/raft/election.c
+@@ -1,4 +1,5 @@
+ #include "election.h"
++#include "../antithesis.h"
+ 
+ #include "../lib/assert.h"
+ #include "../tracing.h"
+@@ -146,6 +147,8 @@ int electionStart(struct raft *r)
+ 			goto err;
+ 		}
+ 		tracef("beginning of term %" PRIu64, term);
++		at_log("term id=%llu term=%llu", (unsigned long long)r->id,
++		       (unsigned long long)term);
+ 
+ 		/* Vote for self */
+ 		rv = r->io->set_vote(r->io, r->id);
+@@ -153,6 +156,9 @@ int electionStart(struct raft *r)
+ 			tracef("set_vote self failed %d", rv);
+ 			goto err;
+ 		}
++		at_log("vote id=%llu term=%llu for=%llu",
++		       (unsigned long long)r->id, (unsigned long long)term,
++		       (unsigned long long)r->id);
+ 
+ 		/* Update our cache too. */
+ 		r->current_term = term;
+@@ -292,6 +298,10 @@ grant_vote:
+ 			return rv;
+ 		}
+ 		r->voted_for = args->candidate_id;
++		at_log("vote id=%llu term=%llu for=%llu",
++		       (unsigned long long)r->id,
++		       (unsigned long long)r->current_term,
++		       (unsigned long long)args->candidate_id);
+ 
+ 		/* Reset the election timer. */
+ 		r->election_timer_start = r->io->time(r->io);
+diff --git a/src/raft/recv.c b/src/raft/recv.c
+index 010cb86..c234899 100644
+--- a/src/raft/recv.c
++++ b/src/raft/recv.c
+@@ -1,4 +1,5 @@
+ #include "recv.h"
++#include "../antithesis.h"
+ 
+ #include "../lib/assert.h"
+ #include "convert.h"
+@@ -128,11 +129,25 @@ int recvBumpCurrentTerm(struct raft *r, raft_term term)
+ 	}
+ 	tracef("%s", msg);
+ 
++	at_assert(AT_TERM_MONOTONIC, term > r->current_term,
++		  "{\"id\":%llu,\"term\":%llu,\"current_term\":%llu}",
++		  (unsigned long long)r->id, (unsigned long long)term,
++		  (unsigned long long)r->current_term);
++	if (r->state == RAFT_LEADER) {
++		at_assert(AT_LEADER_STEPS_DOWN_HIGHER_TERM, true,
++			  "{\"id\":%llu,\"term\":%llu,\"new_term\":%llu}",
++			  (unsigned long long)r->id,
++			  (unsigned long long)r->current_term,
++			  (unsigned long long)term);
++	}
++
+ 	/* Save the new term to persistent store, resetting the vote. */
+ 	rv = r->io->set_term(r->io, term);
+ 	if (rv != 0) {
+ 		return rv;
+ 	}
++	at_log("term id=%llu term=%llu", (unsigned long long)r->id,
++	       (unsigned long long)term);
+ 
+ 	/* Update our cache too. */
+ 	r->current_term = term;
+diff --git a/src/raft/recv_append_entries.c b/src/raft/recv_append_entries.c
+index 35a9c69..381a457 100644
+--- a/src/raft/recv_append_entries.c
++++ b/src/raft/recv_append_entries.c
+@@ -1,4 +1,5 @@
+ #include "recv_append_entries.h"
++#include "../antithesis.h"
+ 
+ #include "../lib/assert.h"
+ #include "../tracing.h"
+@@ -88,6 +89,12 @@ int recvAppendEntries(struct raft *r,
+ 	 * higher term (and in that case we step down). It can't have the same
+ 	 * term because at most one leader can be elected at any given term.
+ 	 */
++	if (r->state == RAFT_LEADER) {
++		at_assert(AT_TWO_LEADERS_SAME_TERM, false,
++			  "{\"id\":%llu,\"other\":%llu,\"term\":%llu}",
++			  (unsigned long long)r->id, (unsigned long long)id,
++			  (unsigned long long)args->term);
++	}
+ 	dqlite_assert(r->state == RAFT_FOLLOWER || r->state == RAFT_CANDIDATE);
+ 	dqlite_assert(r->current_term == args->term);
+ 
+diff --git a/src/raft/recv_timeout_now.c b/src/raft/recv_timeout_now.c
+index 469df60..57f0eef 100644
+--- a/src/raft/recv_timeout_now.c
++++ b/src/raft/recv_timeout_now.c
+@@ -1,4 +1,5 @@
+ #include "recv_timeout_now.h"
++#include "../antithesis.h"
+ 
+ #include "../lib/assert.h"
+ #include "../tracing.h"
+@@ -70,6 +71,7 @@ int recvTimeoutNow(struct raft *r,
+ 	}
+ 
+ 	/* Convert to candidate and start a new election. */
++	at_assert(AT_TIMEOUT_NOW_ELECTION, true, "{\"id\":%llu}", (unsigned long long)r->id);
+ 	rv = convertToCandidate(r, true /* disrupt leader */);
+ 	if (rv != 0) {
+ 		tracef("convertToCandidate failed: %d", rv);
+diff --git a/src/raft/replication.c b/src/raft/replication.c
+index f749a6b..76e02cd 100644
+--- a/src/raft/replication.c
++++ b/src/raft/replication.c
+@@ -13,6 +13,7 @@
+ #include "membership.h"
+ #include "progress.h"
+ #include "replication.h"
++#include "../antithesis.h"
+ #include "request.h"
+ #include "snapshot.h"
+ 
+@@ -1117,6 +1118,13 @@ static int deleteConflictingEntries(struct raft *r,
+ 			if (entry_index <= r->commit_index) {
+ 				/* Should never happen; something is seriously
+ 				 * wrong! */
++				at_assert(AT_COMMITTED_CONFLICT, false,
++					  "{\"id\":%llu,\"index\":%llu,\"local_term\":%llu,\"entry_term\":%llu,\"commit_index\":%llu}",
++					  (unsigned long long)r->id,
++					  (unsigned long long)entry_index,
++					  (unsigned long long)local_term,
++					  (unsigned long long)entry->term,
++					  (unsigned long long)r->commit_index);
+ 				tracef(
+ 				    "new index conflicts with committed entry "
+ 				    "-> shutdown");
+@@ -1124,6 +1132,11 @@ static int deleteConflictingEntries(struct raft *r,
+ 			}
+ 
+ 			tracef("log mismatch -> truncate (%" PRIu64 ")", entry_index);
++			at_assert(AT_FOLLOWER_TRUNCATES_UNCOMMITTED, true,
++				  "{\"id\":%llu,\"index\":%llu,\"commit_index\":%llu}",
++				  (unsigned long long)r->id,
++				  (unsigned long long)entry_index,
++				  (unsigned long long)r->commit_index);
+ 
+ 			/* Possibly discard uncommitted configuration changes.
+ 			 */
+@@ -1436,6 +1449,12 @@ static void installSnapshotCb(struct raft_io_snapshot_put *req, int status)
+ 	}
+ 
+ 	tracef("restored snapshot with last index %" PRIu64, snapshot->index);
++	at_assert(AT_INSTALL_SNAPSHOT, true, "{\"id\":%llu,\"index\":%llu}",
++		  (unsigned long long)r->id,
++		  (unsigned long long)snapshot->index);
++	at_log("snapshot id=%llu index=%llu term=%llu",
++	       (unsigned long long)r->id, (unsigned long long)snapshot->index,
++	       (unsigned long long)snapshot->term);
+ 
+ 	goto respond;
+ 
+@@ -1816,6 +1835,9 @@ static int takeSnapshot(struct raft *r)
+ 	int rv;
+ 
+ 	tracef("take snapshot at %" PRIu64, r->last_applied);
++	at_assert(AT_TAKE_SNAPSHOT, true, "{\"id\":%llu,\"index\":%llu}",
++		  (unsigned long long)r->id,
++		  (unsigned long long)r->last_applied);
+ 
+ 	snapshot = &r->snapshot.pending;
+ 	snapshot->index = r->last_applied;
+@@ -1871,10 +1893,56 @@ abort:
+ 	return rv;
+ }
+ 
++static raft_index at_prev_commit;
++static raft_index at_prev_applied;
++
++static void atCheckIndexes(struct raft *r)
++{
++	at_assert(AT_COMMIT_INDEX_MONOTONIC, r->commit_index >= at_prev_commit,
++		  "{\"id\":%llu,\"commit_index\":%llu,\"previous\":%llu}",
++		  (unsigned long long)r->id,
++		  (unsigned long long)r->commit_index,
++		  (unsigned long long)at_prev_commit);
++	at_assert(AT_APPLIED_INDEX_MONOTONIC,
++		  r->last_applied >= at_prev_applied &&
++		      r->last_applied <= r->commit_index,
++		  "{\"id\":%llu,\"last_applied\":%llu,\"previous\":%llu,\"commit_index\":%llu}",
++		  (unsigned long long)r->id,
++		  (unsigned long long)r->last_applied,
++		  (unsigned long long)at_prev_applied,
++		  (unsigned long long)r->commit_index);
++	if (r->commit_index > at_prev_commit) {
++		at_prev_commit = r->commit_index;
++	}
++	if (r->last_applied > at_prev_applied) {
++		at_prev_applied = r->last_applied;
++	}
++}
++
++static void atLogApplied(struct raft *r, raft_index before)
++{
++	const struct raft_entry *e;
++	if (r->last_applied <= before) {
++		return;
++	}
++	e = logGet(r->log, r->last_applied);
++	if (e == NULL) {
++		return;
++	}
++	at_log("applied id=%llu index=%llu term=%llu type=%d hash=%016llx",
++	       (unsigned long long)r->id,
++	       (unsigned long long)r->last_applied,
++	       (unsigned long long)e->term, (int)e->type,
++	       (unsigned long long)at_hash(e->buf.base, e->buf.len));
++}
++
+ int replicationApply(struct raft *r)
+ {
+ 	raft_index index;
+ 	int rv = 0;
++	raft_index at_before = r->last_applied;
++
++	atCheckIndexes(r);
+ 
+ 	dqlite_assert(r->state == RAFT_LEADER || r->state == RAFT_FOLLOWER);
+ 	dqlite_assert(r->last_applied <= r->commit_index);
+@@ -1933,6 +2001,9 @@ int replicationApply(struct raft *r)
+ 		}
+ 	}
+ 
++	atLogApplied(r, at_before);
++	atCheckIndexes(r);
++
+ 	if (shouldTakeSnapshot(r)) {
+ 		rv = takeSnapshot(r);
+ 	} else if (rv == RAFT_BUSY) {
+diff --git a/src/raft/start.c b/src/raft/start.c
+index 593191f..af1e480 100644
+--- a/src/raft/start.c
++++ b/src/raft/start.c
+@@ -7,6 +7,7 @@
+ #include "log.h"
+ #include "recv.h"
+ #include "snapshot.h"
++#include "../antithesis.h"
+ #include "tick.h"
+ #include "tracing.h"
+ 
+@@ -165,6 +166,19 @@ int raft_start(struct raft *r)
+ 		return rv;
+ 	}
+ 	dqlite_assert(start_index >= 1);
++	at_log("start id=%llu term=%llu vote=%llu snapshot=%llu start_index=%llu entries=%llu",
++	       (unsigned long long)r->id, (unsigned long long)r->current_term,
++	       (unsigned long long)r->voted_for,
++	       (unsigned long long)(snapshot != NULL ? snapshot->index : 0),
++	       (unsigned long long)start_index, (unsigned long long)n_entries);
++	/* A bootstrapped node starts with one entry, its configuration. */
++	if (n_entries > 1 || snapshot != NULL) {
++		at_assert(AT_RESTART_WITH_LOG, true,
++			  "{\"id\":%llu,\"term\":%llu,\"entries\":%llu}",
++			  (unsigned long long)r->id,
++			  (unsigned long long)r->current_term,
++			  (unsigned long long)n_entries);
++	}
+ 	tracef(
+ 	    "current_term: %" PRIu64 " voted_for: %" PRIu64 " start_index: %" PRIu64 " n_entries: %" PRIu64,
+ 	    r->current_term, r->voted_for, start_index, (uint64_t)n_entries);
