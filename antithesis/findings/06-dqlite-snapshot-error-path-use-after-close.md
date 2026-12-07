@@ -60,6 +60,23 @@ Suggested fix: in `snapshotDatabase`, set `snapshot->conn = NULL` after each `sq
 a failure path (or let the caller do all the cleanup); and treat a busy database as "skip this
 snapshot" rather than an error.
 
+## Minimal reproduction
+
+`antithesis/repros/run-local.sh 06` (dqlite ab62a0d, go-dqlite 24e5a16, stock libraries). One node
+with snapshots every 64 entries (`SnapshotParams{Threshold: 64, Trailing: 128}`), four databases,
+each with two writers of 8 KiB blobs (frequent WAL checkpoints) and two workers running short
+transactions on connections that are opened and closed all the time. The node aborts within about
+a minute (2 of 2 local runs):
+
+```
+/usr/local/lib/libdqlite.so.1(dqlite_fail+0x20)
+         VfsReleaseSnapshot   src/vfs.c:3107
+         fsm__snapshot        src/fsm.c:499
+         replicationApply     src/raft/replication.c:1834
+         append_done          src/raft/uv_append.c:113
+REPRODUCED 06
+```
+
 ## Details
 
 * Antithesis run: `0aa28a9007fb5363076c10593cb64352-68-1`

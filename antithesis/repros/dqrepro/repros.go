@@ -560,3 +560,105 @@ func must(err error) {
 		log.Fatal(fmt.Errorf("setup: %w", err))
 	}
 }
+
+// ---------- 06: a failed snapshot aborts the node ----------
+
+// repro06: one node with very frequent snapshots (dqlite takes a snapshot
+// of every database each time the Raft log grows past the threshold),
+// several databases under heavy write load (so WAL checkpoints are
+// frequent), and many short transactions on constantly reopened
+// connections, as repro 03 runs. When a snapshot finds a database busy,
+// snapshotDatabase closes its connection but leaves the pointer set, and
+// fsm__snapshot's error path releases and closes it again: dqlite_assert
+// fires in VfsReleaseSnapshot (vfs.c) and the node aborts.
+func repro06() bool {
+	nodes, addrs := startCluster("06", 1, 9601, "-snapshots")
+	node := nodes[0]
+	dur := envDuration("REPRO_DURATION", 180*time.Second)
+	stop := time.Now().Add(dur)
+	running := func() bool { return time.Now().Before(stop) && !node.exited.Load() }
+	nDBs := envInt("REPRO_DBS", 4)
+	var wg sync.WaitGroup
+	var writes, txs, refused atomic.Int64
+	for d := range nDBs {
+		name := fmt.Sprintf("snap%d.db", d)
+		setup := openNamedDB(name, addrs)
+		must(retry(30*time.Second, func() error {
+			_, err := setup.Exec(`CREATE TABLE IF NOT EXISTS blob (id INTEGER PRIMARY KEY, data BLOB);
+				CREATE TABLE IF NOT EXISTS marker (id INTEGER PRIMARY KEY)`)
+			return err
+		}))
+		setup.Close()
+		// Writers: 8 KiB blobs, so the WAL often reaches the checkpoint
+		// threshold, and every write grows the Raft log toward the next
+		// snapshot.
+		for w := range 2 {
+			wg.Go(func() {
+				db := openNamedDB(name, addrs)
+				defer db.Close()
+				buf := make([]byte, 8192)
+				for i := 0; running(); i++ {
+					if _, err := db.Exec("INSERT OR REPLACE INTO blob(id, data) VALUES (?, ?)", w*1000+i%500, buf); err == nil {
+						writes.Add(1)
+					}
+				}
+			})
+		}
+		// Short transactions on connections that are opened and closed
+		// all the time, some left open by a refused ROLLBACK (finding 03).
+		for range 2 {
+			wg.Go(func() {
+				for running() {
+					db := openNamedDB(name, addrs)
+					db.SetMaxOpenConns(1)
+					for j := 0; j < 20 && running(); j++ {
+						tx, err := db.Begin()
+						if err != nil {
+							continue
+						}
+						if j%2 == 0 {
+							_, _ = tx.Exec("INSERT OR REPLACE INTO marker(id) VALUES (?)", j)
+						} else {
+							var n int
+							_ = tx.QueryRow("SELECT count(*) FROM marker").Scan(&n)
+						}
+						time.Sleep(time.Duration(rand.IntN(10)) * time.Millisecond)
+						txs.Add(1)
+						if err := tx.Rollback(); err != nil && strings.Contains(err.Error(), "checkpoint in progress") {
+							refused.Add(1)
+						}
+					}
+					db.Close()
+				}
+			})
+		}
+	}
+	for running() {
+		time.Sleep(100 * time.Millisecond)
+	}
+	crashed := node.exited.Load()
+	if !crashed {
+		// Let in-flight work finish before the verdict.
+		time.Sleep(2 * time.Second)
+		crashed = node.exited.Load()
+	}
+	killChildren()
+	wg.Wait()
+	out := node.out.String()
+	abort := ""
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "dqlite_fail") || strings.Contains(l, "VfsReleaseSnapshot") || strings.Contains(l, "fsm__snapshot") || strings.Contains(l, "Assertion") || strings.Contains(l, "SIGABRT") || strings.Contains(l, "signal: aborted") {
+			abort += l + "\n"
+		}
+	}
+	exit := ""
+	if crashed && node.err != nil {
+		exit = node.err.Error()
+	}
+	details := map[string]any{"writes": writes.Load(), "transactions": txs.Load(), "rollbacks_refused": refused.Load(),
+		"crashed": crashed, "exit": exit, "abort_lines": abort}
+	log.Printf("06: %v", details)
+	assert.Reachable("repro06: the node takes snapshots under write load", details)
+	assert.Always(!crashed, "repro06: a node survives taking a snapshot of a busy database", details)
+	return crashed
+}

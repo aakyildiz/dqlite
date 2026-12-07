@@ -36,7 +36,7 @@ func main() {
 			usage()
 		}
 		repros := map[string]func() bool{
-			"01": repro01, "02": repro02, "03": repro03, "04": repro04, "05": repro05,
+			"01": repro01, "02": repro02, "03": repro03, "04": repro04, "05": repro05, "06": repro06,
 		}
 		f, ok := repros[os.Args[2]]
 		if !ok {
@@ -55,6 +55,6 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: dqrepro node ... | idle | run 01..05")
+	fmt.Fprintln(os.Stderr, "usage: dqrepro node ... | idle | run 01..06")
 	os.Exit(2)
 }

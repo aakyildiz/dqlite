@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build, validate and launch the minimal reproductions on Antithesis (one run;
-# each timeline runs one of the five repros).
+# each timeline runs one of the six repros).
 #   launch.sh <max-compute-hours> [extra snouty launch args...]
 set -euo pipefail
 hours=${1:?usage: launch.sh hours}; shift

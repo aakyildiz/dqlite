@@ -124,14 +124,13 @@ reporting `REPRODUCED` / `NOT REPRODUCED` and Antithesis assertions.
 | 03 | WAL checkpoints under load; short transactions on a one-connection pool | refused ROLLBACK → stale read on the reused connection (seconds) |
 | 04 | COMMIT through a proxy that stops forwarding, 5 s context | Commit still blocked after 35 s |
 | 05 | hold messages to the leader, SIGSTOP it, write via the others, queue a read, SIGCONT | 19 of 20 reads stale |
+| 06 | one node, snapshots every 64 entries, 4 databases under blob writes and short transactions on constantly reopened connections | node aborts in `VfsReleaseSnapshot` from `fsm__snapshot`'s error path (under a minute) |
 
-Finding 06 has no repro of its own: it showed up in repro 03 (frequent snapshots while WAL
-checkpoints run) in about 1 of 450 Antithesis timelines.
-
-On Antithesis (12 compute hours, current upstream) every repro reproduced: 01 in 91 of 301
-timelines, 02 in 295/295, 03 in 372/446, 04 in 400/400, 05 in 467 of 876 rounds.
+On Antithesis (one 12-compute-hour run, current upstream, each timeline runs one repro) all six
+reproduced: 01 in 86 of 311 timelines, 02 in 295/295, 03 in 407/464, 04 in 331/331, 05 in 439 of
+911 rounds, 06 in 412/412.
 
 ```sh
-antithesis/repros/run-local.sh 01          # any of 01..05; prints the verdict
+antithesis/repros/run-local.sh 01          # any of 01..06; prints the verdict
 antithesis/repros/launch.sh 12             # Antithesis: one run, one singleton driver per repro
 ```
