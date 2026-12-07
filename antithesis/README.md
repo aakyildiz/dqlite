@@ -17,7 +17,7 @@ All six reproduce with stock libraries at the pinned versions below.
 | P0 | [03](findings/03-stale-reads-after-failed-rollback.md) a refused ROLLBACK/COMMIT leaves the transaction open on a pooled connection | go-dqlite `driver` (triggered by dqlite refusing it during a checkpoint) | acknowledged writes lost, stale reads |
 | P0 | [01](findings/01-go-dqlite-retry-after-leadership-lost.md) a write is retried after "leadership lost" | go-dqlite `driver` | writes applied twice |
 | P1 | [02](findings/02-go-dqlite-panics-on-peer-connection-errors.md) panic on peer connection errors (and #425) | go-dqlite `app` | healthy node crashes |
-| P1 | [06](findings/06-dqlite-snapshot-error-path-use-after-close.md) a failed snapshot uses a closed connection | dqlite `src/fsm.c` | node aborts (rare) |
+| P1 | [06](findings/06-dqlite-snapshot-error-path-use-after-close.md) a failed snapshot uses a closed connection | dqlite `src/fsm.c` | node aborts |
 | P2 | [05](findings/05-dqlite-stale-reads-from-paused-leader.md) a paused leader serves stale reads after it resumes | dqlite `src/leader.c`, `src/raft/tick.c` | reads tens of seconds stale |
 | P2 | [04](findings/04-go-dqlite-commit-ignores-context.md) `Tx.Commit`/`Rollback` ignore the caller's context | go-dqlite `driver` | COMMIT hangs ~15 min |
 
